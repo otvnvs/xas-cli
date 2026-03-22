@@ -1,12 +1,14 @@
 #!/bin/bash
-# xas — Mendix /xas/ command line tool
-# State stored in ~/.xas.json
-# Session cache stored in ~/.xas.session.json
+# mxcli — Mendix /xas/ command line tool
+# State stored in ~/.mxcli.json
+# Session cache stored in ~/.mxcli.session.json
 
 set -euo pipefail
 
-CONFIG_FILE="$HOME/.xas.json"
-SESSION_CACHE="$HOME/.xas.session.json"
+XAS="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+CONFIG_FILE="$HOME/.mxcli.json"
+SESSION_CACHE="$HOME/.mxcli.session.json"
 
 #--------------------------------------------------------------------------------
 # Config helpers
@@ -30,7 +32,7 @@ config_del() {
 # Read from the cached session JSON (populated at login)
 session() {
     if [[ ! -f "$SESSION_CACHE" ]]; then
-        echo "No session cache. Run 'xas login' first." >&2
+        echo "No session cache. Run 'mxcli login' first." >&2
         exit 1
     fi
     jq -r "$1" "$SESSION_CACHE"
@@ -129,21 +131,31 @@ fmt_objects() {
 #--------------------------------------------------------------------------------
 
 cmd_target() {
-    if [[ $# -lt 3 ]]; then
-        echo "Usage: xas target <host> <user> <password>"
-        echo "  e.g. xas target http://localhost:8080 MxAdmin secret"
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: mxcli target <host> [<user> <password>]"
+        echo "  e.g. mxcli target http://localhost:8080 MxAdmin secret"
+        echo "  e.g. mxcli target http://localhost:8080   (anonymous)"
         exit 1
     fi
     config_set "host" "$1"
-    config_set "user" "$2"
-    config_set "pass" "$3"
+    if [[ $# -ge 3 ]]; then
+        config_set "user" "$2"
+        config_set "pass" "$3"
+    else
+        config_del "user"
+        config_del "pass"
+    fi
     config_del "csrftoken"
     if [[ -n "$(config_get cookie_file)" ]]; then
         rm -f "$(config_get cookie_file)"
     fi
     config_del "cookie_file"
     rm -f "$SESSION_CACHE"
-    echo "Target set to $1 (user: $2)"
+    if [[ $# -ge 3 ]]; then
+        echo "Target set to $1 (user: $2)"
+    else
+        echo "Target set to $1 (anonymous)"
+    fi
 }
 
 cmd_login() {
@@ -152,8 +164,8 @@ cmd_login() {
     user=$(config_get "user")
     pass=$(config_get "pass")
 
-    if [[ -z "$host" || -z "$user" || -z "$pass" ]]; then
-        echo "Run 'xas target <host> <user> <password>' first."
+    if [[ -z "$host" ]]; then
+        echo "Run 'mxcli target <host>' first."
         exit 1
     fi
 
@@ -161,15 +173,7 @@ cmd_login() {
     cookie_file=$(mktemp)
     config_set "cookie_file" "$cookie_file"
 
-    # Get session
-    local session_json
-    session_json=$(curl -s \
-        -b "$cookie_file" -c "$cookie_file" \
-        "$host/xas/" \
-        -X POST \
-        -H 'content-type: application/json' \
-        -H 'x-mx-reqtoken: 1-0' \
-        --data-raw '{
+    local get_session_payload='{
             "action": "get_session_data",
             "params": {
                 "hybrid": false, "offline": true, "referrer": null,
@@ -178,50 +182,55 @@ cmd_login() {
                 "preferredLanguages": ["en-US","en"], "version": 2
             },
             "profiledata": {"1-0": 16}
-        }')
+        }'
+
+    # Get initial session + CSRF token
+    local session_json
+    session_json=$(curl -s \
+        -b "$cookie_file" -c "$cookie_file" \
+        "$host/xas/" \
+        -X POST \
+        -H 'content-type: application/json' \
+        -H 'x-mx-reqtoken: 1-0' \
+        --data-raw "$get_session_payload")
     local csrf
     csrf=$(echo "$session_json" | jq -r '.csrftoken')
     config_set "csrftoken" "$csrf"
 
-    # Login and cache the full response — it contains metadata, enumerations, roles, etc.
-    local login_json
-    login_json=$(curl -s \
-        -b "$cookie_file" -c "$cookie_file" \
-        "$host/xas/" \
-        -X POST \
-        -H 'content-type: application/json' \
-        -H "x-csrf-token: $csrf" \
-        --data-raw '{
-            "action": "login",
-            "params": {"username": "'"$user"'", "password": "'"$pass"'"},
-            "profiledata": {}
-        }')
-    csrf=$(echo "$login_json" | jq -r '.csrftoken')
-    config_set "csrftoken" "$csrf"
+    if [[ -z "$user" ]]; then
+        # Anonymous — the first get_session_data response is the session; use it as-is
+        echo "$session_json" | jq '.' > "$SESSION_CACHE"
+        echo "Connected to $host (anonymous)"
+    else
+        # Authenticated — login then re-fetch session data as the logged-in user
+        local login_json
+        login_json=$(curl -s \
+            -b "$cookie_file" -c "$cookie_file" \
+            "$host/xas/" \
+            -X POST \
+            -H 'content-type: application/json' \
+            -H "x-csrf-token: $csrf" \
+            --data-raw '{
+                "action": "login",
+                "params": {"username": "'"$user"'", "password": "'"$pass"'"},
+                "profiledata": {}
+            }')
+        csrf=$(echo "$login_json" | jq -r '.csrftoken')
+        config_set "csrftoken" "$csrf"
 
-    # Call get_session_data again now that we are authenticated — this response
-    # contains the full metadata, enumerations, roles, etc. for the logged-in user
-    local full_session_json
-    full_session_json=$(curl -s \
-        -b "$cookie_file" -c "$cookie_file" \
-        "$host/xas/" \
-        -X POST \
-        -H 'content-type: application/json' \
-        -H "x-csrf-token: $csrf" \
-        -H 'x-mx-reqtoken: 1-1' \
-        --data-raw '{
-            "action": "get_session_data",
-            "params": {
-                "hybrid": false, "offline": true, "referrer": null,
-                "profile": "", "timezoneoffset": -120,
-                "timezoneId": "Africa/Johannesburg",
-                "preferredLanguages": ["en-US","en"], "version": 2
-            },
-            "profiledata": {"1-1": 16}
-        }')
-    echo "$full_session_json" | jq '.' > "$SESSION_CACHE"
-
-    echo "Logged in to $host as $user"
+        # Re-fetch session data now authenticated to get the full domain model metadata
+        local full_session_json
+        full_session_json=$(curl -s \
+            -b "$cookie_file" -c "$cookie_file" \
+            "$host/xas/" \
+            -X POST \
+            -H 'content-type: application/json' \
+            -H "x-csrf-token: $csrf" \
+            -H 'x-mx-reqtoken: 1-1' \
+            --data-raw "$get_session_payload")
+        echo "$full_session_json" | jq '.' > "$SESSION_CACHE"
+        echo "Logged in to $host as $user"
+    fi
 }
 
 cmd_logout() {
@@ -234,9 +243,14 @@ cmd_logout() {
 
 cmd_status() {
     echo "Host    : $(config_get host)"
-    echo "User    : $(config_get user)"
-    local csrf
+    local user csrf
+    user=$(config_get "user")
     csrf=$(config_get csrftoken)
+    if [[ -n "$user" ]]; then
+        echo "User    : $user"
+    else
+        echo "User    : (anonymous)"
+    fi
     if [[ -n "$csrf" ]]; then
         echo "Session : active"
         if [[ -f "$SESSION_CACHE" ]]; then
@@ -245,7 +259,7 @@ cmd_status() {
             echo "Roles   : $roles"
         fi
     else
-        echo "Session : not logged in"
+        echo "Session : not connected"
     fi
 }
 
@@ -259,7 +273,7 @@ cmd_modules() {
 }
 
 cmd_entities() {
-    # xas entities [module]
+    # mxcli entities [module]
     if [[ $# -ge 1 ]]; then
         session "[.metadata[].objectType | select(startswith(\"$1.\"))]| .[]"
     else
@@ -268,9 +282,9 @@ cmd_entities() {
 }
 
 cmd_describe() {
-    # xas describe <Module.Entity>
+    # mxcli describe <Module.Entity>
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas describe <Module.Entity>"
+        echo "Usage: mxcli describe <Module.Entity>"
         exit 1
     fi
     local entity=$1
@@ -320,7 +334,7 @@ cmd_describe() {
 }
 
 cmd_enums() {
-    # xas enums [Module.EnumName]
+    # mxcli enums [Module.EnumName]
     if [[ $# -ge 1 ]]; then
         jq --arg e "$1" '.enumerations[$e] // [] | .[] | "\(.[0])  (\(.[1]))"' "$SESSION_CACHE" -r
     else
@@ -347,7 +361,7 @@ cmd_users() {
 
 cmd_get() {
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas get <guid>"
+        echo "Usage: mxcli get <guid>"
         exit 1
     fi
     local result
@@ -360,7 +374,7 @@ cmd_get() {
 
 cmd_create() {
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas create <Module.Entity> [key=value ...]"
+        echo "Usage: mxcli create <Module.Entity> [key=value ...]"
         exit 1
     fi
     local entity=$1; shift
@@ -397,7 +411,7 @@ cmd_create() {
 
 cmd_set() {
     if [[ $# -lt 3 ]]; then
-        echo "Usage: xas set <guid> <Module.Entity> key=value [key=value ...]"
+        echo "Usage: mxcli set <guid> <Module.Entity> key=value [key=value ...]"
         exit 1
     fi
     local guid=$1 entity=$2; shift 2
@@ -431,7 +445,7 @@ cmd_set() {
 
 cmd_delete() {
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas delete <guid> [guid ...]"
+        echo "Usage: mxcli delete <guid> [guid ...]"
         exit 1
     fi
     local guids_json
@@ -450,9 +464,9 @@ cmd_delete() {
 
 
 cmd_drop() {
-    # xas drop <Module.Entity> [--yes]
+    # mxcli drop <Module.Entity> [--yes]
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas drop <Module.Entity> [--yes]"
+        echo "Usage: mxcli drop <Module.Entity> [--yes]"
         exit 1
     fi
     local entity=$1
@@ -526,8 +540,8 @@ cmd_drop() {
 
 cmd_query() {
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas query <xpath> [offset] [amount]"
-        echo "  e.g. xas query \"//Main.A[a = 'def']\""
+        echo "Usage: mxcli query <xpath> [offset] [amount]"
+        echo "  e.g. mxcli query \"//Main.A[a = 'def']\""
         exit 1
     fi
     local xpath=$1
@@ -549,7 +563,7 @@ cmd_query() {
 
 cmd_path() {
     if [[ $# -lt 3 ]]; then
-        echo "Usage: xas path <guid> <Module.Association> <Module.TargetEntity> [forward|reverse]"
+        echo "Usage: mxcli path <guid> <Module.Association> <Module.TargetEntity> [forward|reverse]"
         exit 1
     fi
     local guid=$1 assoc=$2 entity=$3 direction=${4:-forward}
@@ -568,7 +582,7 @@ cmd_path() {
 
 cmd_run() {
     if [[ $# -lt 1 ]]; then
-        echo "Usage: xas run <Module.Microflow> [guid]"
+        echo "Usage: mxcli run <Module.Microflow> [guid]"
         exit 1
     fi
     local mf=$1
@@ -606,22 +620,22 @@ cmd_run() {
 
 MXCLI_COMMANDS="target login logout status modules entities describe enums roles users create get set delete query path run repl help exit quit"
 
-_xas_entities() {
-    local cache="$HOME/.xas.session.json"
+_mxcli_entities() {
+    local cache="$HOME/.mxcli.session.json"
     [[ -f "$cache" ]] && jq -r '[.metadata[].objectType] | sort | .[]' "$cache" 2>/dev/null || true
 }
 
-_xas_modules() {
-    local cache="$HOME/.xas.session.json"
+_mxcli_modules() {
+    local cache="$HOME/.mxcli.session.json"
     [[ -f "$cache" ]] && jq -r '[.metadata[].objectType | split(".")[0]] | unique | .[]' "$cache" 2>/dev/null || true
 }
 
-_xas_enums() {
-    local cache="$HOME/.xas.session.json"
+_mxcli_enums() {
+    local cache="$HOME/.mxcli.session.json"
     [[ -f "$cache" ]] && jq -r '.enumerations | keys | .[]' "$cache" 2>/dev/null || true
 }
 
-_xas_complete() {
+_mxcli_complete() {
     local line="${READLINE_LINE}"
     local words=($line)
     local nwords=${#words[@]}
@@ -654,7 +668,7 @@ _xas_complete() {
         describe|create)
             while IFS= read -r e; do
                 [[ "$e" == "$cur"* ]] && candidates+=("$e")
-            done < <(_xas_entities)
+            done < <(_mxcli_entities)
             ;;
         set)
             # guid is arg1 (no completion), entity is arg2
@@ -662,18 +676,18 @@ _xas_complete() {
             if [[ $argpos -eq 3 ]]; then
                 while IFS= read -r e; do
                     [[ "$e" == "$cur"* ]] && candidates+=("$e")
-                done < <(_xas_entities)
+                done < <(_mxcli_entities)
             fi
             ;;
         entities)
             while IFS= read -r m; do
                 [[ "$m" == "$cur"* ]] && candidates+=("$m")
-            done < <(_xas_modules)
+            done < <(_mxcli_modules)
             ;;
         enums)
             while IFS= read -r e; do
                 [[ "$e" == "$cur"* ]] && candidates+=("$e")
-            done < <(_xas_enums)
+            done < <(_mxcli_enums)
             ;;
         path)
             local argpos=$nwords; [[ "$line" == *" " ]] && argpos=$((nwords+1))
@@ -688,7 +702,7 @@ _xas_complete() {
             if [[ $argpos -eq 2 ]]; then
                 while IFS= read -r e; do
                     local s="//$e"; [[ "$s" == "$cur"* ]] && candidates+=("$s")
-                done < <(_xas_entities)
+                done < <(_mxcli_entities)
             fi
             ;;
     esac
@@ -705,13 +719,13 @@ _xas_complete() {
 }
 
 cmd_repl() {
-    bind -x '"\t":"_xas_complete"'
+    bind -x '"\t":"_mxcli_complete"'
 
     set -o history
 
     local host
     host=$(config_get "host" 2>/dev/null || echo "not set")
-    echo "xas REPL  —  $host"
+    echo "mxcli REPL  —  $host"
     echo "Tab completion active. Type 'help' for commands, Ctrl-D or 'exit' to quit."
     echo ""
 
@@ -747,6 +761,7 @@ cmd_repl() {
             path)     cmd_path     "${rargs[@]}" ;;
             run)      cmd_run      "${rargs[@]}" ;;
             help)     usage ;;
+            script)      cmd_script "${rargs[@]}" ;;
             repl)     echo "Already in REPL mode." ;;
             *)        echo "Unknown command: $rcmd  (type 'help' for list)" ;;
         esac
@@ -755,17 +770,45 @@ cmd_repl() {
     echo "Bye."
 }
 
+
+#--------------------------------------------------------------------------------
+# Script
+#--------------------------------------------------------------------------------
+cmd_script() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: mxcli script <filename.txt>"
+        exit 1
+    fi
+
+    local script_file=$1
+    if [[ ! -f "$script_file" ]]; then
+        echo "Error: File '$script_file' not found."
+        exit 1
+    fi
+
+    echo "Running script: $script_file..."
+    
+    # Read file line by line, skipping empty lines and comments (#)
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # Clean whitespace and skip comments
+        line=$(echo "$line" | xargs)
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        
+        "$XAS" $line
+    done < "$script_file"
+}
+
 #--------------------------------------------------------------------------------
 # Usage
 #--------------------------------------------------------------------------------
 usage() {
     cat <<EOF
-xas — Mendix /xas/ CLI
-  config : ~/.xas.json
-  cache  : ~/.xas.session.json  (populated at login)
+mxcli — Mendix /xas/ CLI
+  config : ~/.mxcli.json
+  cache  : ~/.mxcli.session.json  (populated at login)
 
 SESSION
-  target    <host> <user> <pass>               Set server and credentials
+  target    <host> [<user> <pass>]             Set server and credentials (omit user/pass for anonymous)
   login                                         Authenticate and cache session
   logout                                        End session and clear cache
   status                                        Show target, session, and roles
@@ -790,22 +833,24 @@ QUERY
   path      <guid> <Assoc> <Entity> [fwd|rev]   Traverse association
   run       <Module.Microflow> [guid]           Execute a microflow
   repl                                          Start interactive REPL with tab completion
+  script    scriptpath                          Run script
 
 EXAMPLES
-  xas target http://localhost:8080 MxAdmin secret
-  xas login
-  xas modules
-  xas entities Main
-  xas describe Main.Customer
-  xas enums Main.CustomerStatus
-  xas create Main.Customer Name=Acme Status=Active
-  xas query "//Main.Customer[Status = 'Active']"
-  xas set 281474976710657 Main.Customer Status=Inactive
-  xas path 281474976710657 Main.Customer_Address Main.Address forward
-  xas run Main.SendWelcomeEmail 281474976710657
-  xas delete 281474976710657
-  xas logout
-  xas repl
+  mxcli target http://localhost:8080 MxAdmin secret
+  mxcli login
+  mxcli modules
+  mxcli entities Main
+  mxcli describe Main.Customer
+  mxcli enums Main.CustomerStatus
+  mxcli create Main.Customer Name=Acme Status=Active
+  mxcli query "//Main.Customer[Status = 'Active']"
+  mxcli set 281474976710657 Main.Customer Status=Inactive
+  mxcli path 281474976710657 Main.Customer_Address Main.Address forward
+  mxcli run Main.SendWelcomeEmail 281474976710657
+  mxcli delete 281474976710657
+  mxcli logout
+  mxcli repl
+  mxcli script myscript.txt
 EOF
 }
 
@@ -835,6 +880,7 @@ case $cmd in
     path)     cmd_path     "$@" ;;
     run)      cmd_run      "$@" ;;
     repl)     cmd_repl          ;;
+    script)   cmd_script "$@" ;;
     *)        echo "Unknown command: $cmd"; usage; exit 1 ;;
 esac
 

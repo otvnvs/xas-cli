@@ -1,0 +1,10 @@
+target https://woodvision.nl
+login
+modules
+entities Woodvision
+describe Woodvision.Brochure
+query //System.FileDocument
+query //Woodvision.ProductMedia
+query //Woodvision.Product
+query //Woodvision.ProductText
+logout
