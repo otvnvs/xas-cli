@@ -1,0 +1,840 @@
+#!/bin/bash
+# xas — Mendix /xas/ command line tool
+# State stored in ~/.xas.json
+# Session cache stored in ~/.xas.session.json
+
+set -euo pipefail
+
+CONFIG_FILE="$HOME/.xas.json"
+SESSION_CACHE="$HOME/.xas.session.json"
+
+#--------------------------------------------------------------------------------
+# Config helpers
+#--------------------------------------------------------------------------------
+config_get() {
+    jq -r ".$1 // empty" "$CONFIG_FILE" 2>/dev/null
+}
+
+config_set() {
+    local key=$1 val=$2
+    local tmp=$(mktemp)
+    if [[ ! -f "$CONFIG_FILE" ]]; then echo '{}' > "$CONFIG_FILE"; fi
+    jq --arg v "$val" ".$key = \$v" "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+}
+
+config_del() {
+    local tmp=$(mktemp)
+    jq "del(.$1)" "$CONFIG_FILE" > "$tmp" && mv "$tmp" "$CONFIG_FILE"
+}
+
+# Read from the cached session JSON (populated at login)
+session() {
+    if [[ ! -f "$SESSION_CACHE" ]]; then
+        echo "No session cache. Run 'xas login' first." >&2
+        exit 1
+    fi
+    jq -r "$1" "$SESSION_CACHE"
+}
+
+#--------------------------------------------------------------------------------
+# HTTP helper — all XAS calls go through here
+#--------------------------------------------------------------------------------
+xas() {
+    local payload=$1
+    local cookie_file host csrf
+    cookie_file=$(config_get "cookie_file")
+    host=$(config_get "host")
+    csrf=$(config_get "csrftoken")
+
+    curl -s \
+        -b "$cookie_file" \
+        -c "$cookie_file" \
+        "$host/xas/" \
+        -X POST \
+        -H 'content-type: application/json' \
+        -H "x-csrf-token: $csrf" \
+        --data-raw "$payload"
+}
+
+
+#--------------------------------------------------------------------------------
+# Output formatters
+#--------------------------------------------------------------------------------
+
+# Pad tab-separated lines into aligned columns (awk reimplementation of column -t)
+fmt_table() {
+    awk -F'\t' '
+    {
+        rows[NR] = $0
+        for (i=1; i<=NF; i++) if (length($i) > w[i]) w[i] = length($i)
+        if (NF > ncols) ncols = NF
+    }
+    END {
+        for (r=1; r<=NR; r++) {
+            n = split(rows[r], f, "\t")
+            for (i=1; i<=ncols; i++) printf "%-*s", w[i]+2, f[i]
+            print ""
+        }
+    }'
+}
+
+# Render a single object as a vertical key/value table:
+#   guid        7599824371239552
+#   objectType  Main.A
+#   a           null
+#   b           0
+fmt_object() {
+    local json=$1
+    echo "$json" | jq -r '
+        .objects[0] |
+        ( "guid\t"       + .guid ),
+        ( "objectType\t" + .objectType ),
+        ( .attributes | to_entries[] |
+            .key + "\t" + (.value.value | tostring) )
+    ' | fmt_table
+}
+
+# Render a list of objects as an aligned table with a header row:
+#   guid              objectType  a     b   Main.A_B
+#   7599824371239522  Main.A      null  0   null
+#   7599824371239413  Main.A      hello 42  null
+fmt_objects() {
+    local json=$1
+    local count
+    count=$(echo "$json" | jq -r '.count // (.objects | length)')
+    local obj_count
+    obj_count=$(echo "$json" | jq '.objects | length')
+
+    if [[ "$obj_count" -eq 0 ]]; then
+        echo "0 row(s)"
+        return
+    fi
+
+    {
+        echo "$json" | jq -r '
+            [ "guid", "objectType" ] + ( .objects[0].attributes | keys ) | join("\t")
+        '
+        echo "$json" | jq -r '
+            .objects[] |
+            ([ .guid, .objectType ] + [ .attributes | to_entries[] | (.value.value | tostring) ]) |
+            join("\t")
+        '
+    } | fmt_table
+    echo ""
+    echo "$count row(s)"
+}
+
+#--------------------------------------------------------------------------------
+# target / login / logout / status
+#--------------------------------------------------------------------------------
+
+cmd_target() {
+    if [[ $# -lt 3 ]]; then
+        echo "Usage: xas target <host> <user> <password>"
+        echo "  e.g. xas target http://localhost:8080 MxAdmin secret"
+        exit 1
+    fi
+    config_set "host" "$1"
+    config_set "user" "$2"
+    config_set "pass" "$3"
+    config_del "csrftoken"
+    if [[ -n "$(config_get cookie_file)" ]]; then
+        rm -f "$(config_get cookie_file)"
+    fi
+    config_del "cookie_file"
+    rm -f "$SESSION_CACHE"
+    echo "Target set to $1 (user: $2)"
+}
+
+cmd_login() {
+    local host user pass
+    host=$(config_get "host")
+    user=$(config_get "user")
+    pass=$(config_get "pass")
+
+    if [[ -z "$host" || -z "$user" || -z "$pass" ]]; then
+        echo "Run 'xas target <host> <user> <password>' first."
+        exit 1
+    fi
+
+    local cookie_file
+    cookie_file=$(mktemp)
+    config_set "cookie_file" "$cookie_file"
+
+    # Get session
+    local session_json
+    session_json=$(curl -s \
+        -b "$cookie_file" -c "$cookie_file" \
+        "$host/xas/" \
+        -X POST \
+        -H 'content-type: application/json' \
+        -H 'x-mx-reqtoken: 1-0' \
+        --data-raw '{
+            "action": "get_session_data",
+            "params": {
+                "hybrid": false, "offline": true, "referrer": null,
+                "profile": "", "timezoneoffset": -120,
+                "timezoneId": "Africa/Johannesburg",
+                "preferredLanguages": ["en-US","en"], "version": 2
+            },
+            "profiledata": {"1-0": 16}
+        }')
+    local csrf
+    csrf=$(echo "$session_json" | jq -r '.csrftoken')
+    config_set "csrftoken" "$csrf"
+
+    # Login and cache the full response — it contains metadata, enumerations, roles, etc.
+    local login_json
+    login_json=$(curl -s \
+        -b "$cookie_file" -c "$cookie_file" \
+        "$host/xas/" \
+        -X POST \
+        -H 'content-type: application/json' \
+        -H "x-csrf-token: $csrf" \
+        --data-raw '{
+            "action": "login",
+            "params": {"username": "'"$user"'", "password": "'"$pass"'"},
+            "profiledata": {}
+        }')
+    csrf=$(echo "$login_json" | jq -r '.csrftoken')
+    config_set "csrftoken" "$csrf"
+
+    # Call get_session_data again now that we are authenticated — this response
+    # contains the full metadata, enumerations, roles, etc. for the logged-in user
+    local full_session_json
+    full_session_json=$(curl -s \
+        -b "$cookie_file" -c "$cookie_file" \
+        "$host/xas/" \
+        -X POST \
+        -H 'content-type: application/json' \
+        -H "x-csrf-token: $csrf" \
+        -H 'x-mx-reqtoken: 1-1' \
+        --data-raw '{
+            "action": "get_session_data",
+            "params": {
+                "hybrid": false, "offline": true, "referrer": null,
+                "profile": "", "timezoneoffset": -120,
+                "timezoneId": "Africa/Johannesburg",
+                "preferredLanguages": ["en-US","en"], "version": 2
+            },
+            "profiledata": {"1-1": 16}
+        }')
+    echo "$full_session_json" | jq '.' > "$SESSION_CACHE"
+
+    echo "Logged in to $host as $user"
+}
+
+cmd_logout() {
+    xas '{"action":"logout","params":{},"profiledata":{}}' > /dev/null
+    rm -f "$(config_get cookie_file)" "$SESSION_CACHE"
+    config_del "cookie_file"
+    config_del "csrftoken"
+    echo "Logged out"
+}
+
+cmd_status() {
+    echo "Host    : $(config_get host)"
+    echo "User    : $(config_get user)"
+    local csrf
+    csrf=$(config_get csrftoken)
+    if [[ -n "$csrf" ]]; then
+        echo "Session : active"
+        if [[ -f "$SESSION_CACHE" ]]; then
+            local roles
+            roles=$(jq -r '.roles // [] | join(", ")' "$SESSION_CACHE")
+            echo "Roles   : $roles"
+        fi
+    else
+        echo "Session : not logged in"
+    fi
+}
+
+#--------------------------------------------------------------------------------
+# Schema / metadata commands (read from session cache — no network calls)
+#--------------------------------------------------------------------------------
+
+cmd_modules() {
+    # List all modules (unique prefixes of entity objectTypes)
+    session '[.metadata[].objectType | split(".")[0]] | unique | .[]'
+}
+
+cmd_entities() {
+    # xas entities [module]
+    if [[ $# -ge 1 ]]; then
+        session "[.metadata[].objectType | select(startswith(\"$1.\"))]| .[]"
+    else
+        session '[.metadata[].objectType] | sort | .[]'
+    fi
+}
+
+cmd_describe() {
+    # xas describe <Module.Entity>
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas describe <Module.Entity>"
+        exit 1
+    fi
+    local entity=$1
+
+    local meta
+    meta=$(jq --arg e "$entity" '.metadata[] | select(.objectType == $e)' "$SESSION_CACHE")
+
+    if [[ -z "$meta" ]]; then
+        echo "Entity '$entity' not found in session cache."
+        exit 1
+    fi
+
+    local persistable generalization
+    persistable=$(echo "$meta" | jq -r '.persistable')
+    generalization=$(echo "$meta" | jq -r '.properties.generalization // "none"')
+
+    echo "Entity      : $entity"
+    echo "Persistable : $persistable"
+    echo "Generalizes : $generalization"
+
+    local subclasses
+    subclasses=$(echo "$meta" | jq -r '.properties.subclasses | join(", ")')
+    [[ -n "$subclasses" ]] && echo "Subclasses  : $subclasses"
+
+    local superclasses
+    superclasses=$(echo "$meta" | jq -r '.properties.superclasses | join(", ")')
+    [[ -n "$superclasses" ]] && echo "Superclasses: $superclasses"
+
+    echo ""
+    echo "ATTRIBUTES"
+    echo "$meta" | jq -r '
+        .attributes | to_entries[] |
+        select(.value.type != "ObjectReference" and .value.type != "ObjectReferenceSet") |
+        "  \(.key)  [\(.value.type)]" +
+        (if .value.readonly then " (readonly)" else "" end) +
+        (if .value.defaultValue then " default=\(.value.defaultValue)" else "" end)
+    '
+
+    echo ""
+    echo "ASSOCIATIONS"
+    echo "$meta" | jq -r '
+        .attributes | to_entries[] |
+        select(.value.type == "ObjectReference" or .value.type == "ObjectReferenceSet") |
+        "  \(.key)  -> \(.value.klass)  [\(.value.type)]" +
+        (if .value.readonly then " (readonly)" else "" end)
+    '
+}
+
+cmd_enums() {
+    # xas enums [Module.EnumName]
+    if [[ $# -ge 1 ]]; then
+        jq --arg e "$1" '.enumerations[$e] // [] | .[] | "\(.[0])  (\(.[1]))"' "$SESSION_CACHE" -r
+    else
+        jq -r '.enumerations | keys | .[]' "$SESSION_CACHE"
+    fi
+}
+
+cmd_roles() {
+    session '.roles | .[]'
+}
+
+cmd_users() {
+    # List demo users from session (only present in dev mode)
+    if ! jq -e '.demoUsers | length > 0' "$SESSION_CACHE" > /dev/null 2>&1; then
+        echo "No demo users in session (only available in dev mode)."
+        exit 0
+    fi
+    jq -r '.demoUsers[] | "\(.name)  roles: \(.roles | join(", "))"' "$SESSION_CACHE"
+}
+
+#--------------------------------------------------------------------------------
+# Object CRUD
+#--------------------------------------------------------------------------------
+
+cmd_get() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas get <guid>"
+        exit 1
+    fi
+    local result
+    result=$(xas '{
+        "action": "retrieve_by_ids",
+        "params": { "ids": ["'"$1"'"], "schema": {} }
+    }')
+    fmt_object "$result"
+}
+
+cmd_create() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas create <Module.Entity> [key=value ...]"
+        exit 1
+    fi
+    local entity=$1; shift
+
+    local tmp
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' RETURN
+
+    xas '{
+        "action": "instantiate",
+        "params": { "objecttype": "'"$entity"'" }
+    }' | jq '.' > "$tmp"
+
+    local guid hash
+    guid=$(jq -r '.actionResult' "$tmp")
+    hash=$(jq -r '.objects[0].hash' "$tmp")
+
+    local changes='{}'
+    for pair in "$@"; do
+        local key="${pair%%=*}"
+        local val="${pair#*=}"
+        changes=$(echo "$changes" | jq --arg k "$key" --arg v "$val" '.[$k] = {"value": $v}')
+    done
+
+    local result
+    result=$(xas '{
+        "action": "commit",
+        "params": { "guids": ["'"$guid"'"] },
+        "changes": { "'"$guid"'": '"$changes"' },
+        "objects": [{ "objectType": "'"$entity"'", "guid": "'"$guid"'", "hash": "'"$hash"'", "attributes": {} }]
+    }')
+    fmt_object "$result"
+}
+
+cmd_set() {
+    if [[ $# -lt 3 ]]; then
+        echo "Usage: xas set <guid> <Module.Entity> key=value [key=value ...]"
+        exit 1
+    fi
+    local guid=$1 entity=$2; shift 2
+
+    local tmp
+    tmp=$(mktemp)
+    trap 'rm -f "$tmp"' RETURN
+    xas '{
+        "action": "retrieve_by_ids",
+        "params": { "ids": ["'"$guid"'"], "schema": {} }
+    }' | jq '.' > "$tmp"
+    local hash
+    hash=$(jq -r '.objects[0].hash' "$tmp")
+
+    local changes='{}'
+    for pair in "$@"; do
+        local key="${pair%%=*}"
+        local val="${pair#*=}"
+        changes=$(echo "$changes" | jq --arg k "$key" --arg v "$val" '.[$k] = {"value": $v}')
+    done
+
+    local result
+    result=$(xas '{
+        "action": "commit",
+        "params": { "guids": ["'"$guid"'"] },
+        "changes": { "'"$guid"'": '"$changes"' },
+        "objects": [{ "objectType": "'"$entity"'", "guid": "'"$guid"'", "hash": "'"$hash"'", "attributes": {} }]
+    }')
+    fmt_object "$result"
+}
+
+cmd_delete() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas delete <guid> [guid ...]"
+        exit 1
+    fi
+    local guids_json
+    guids_json=$(printf '%s\n' "$@" | jq -R . | jq -sc .)
+    xas '{
+        "action": "delete",
+        "params": { "guids": '"$guids_json"' },
+        "changes": {},
+        "objects": []
+    }' | jq '.'
+}
+
+#--------------------------------------------------------------------------------
+# Query
+#--------------------------------------------------------------------------------
+
+
+cmd_drop() {
+    # xas drop <Module.Entity> [--yes]
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas drop <Module.Entity> [--yes]"
+        exit 1
+    fi
+    local entity=$1
+    local confirm=${2:-}
+
+    # Count first so the user knows what they're deleting
+    local count_json
+    count_json=$(xas '{
+        "action": "retrieve_by_xpath",
+        "params": {
+            "xpath": "//'"$entity"'",
+            "schema": { "offset": 0, "amount": 1 },
+            "count": true
+        },
+        "profiledata": {}
+    }')
+    local total
+    total=$(echo "$count_json" | jq -r '.count // 0')
+
+    if [[ "$total" -eq 0 ]]; then
+        echo "No objects found for $entity."
+        return
+    fi
+
+    # Confirm unless --yes passed
+    if [[ "$confirm" != "--yes" ]]; then
+        read -r -p "Delete $total object(s) of type $entity? [y/N] " answer
+        [[ "$answer" != "y" && "$answer" != "Y" ]] && { echo "Aborted."; return; }
+    fi
+
+    local batch=50
+    local offset=0
+    local deleted=0
+
+    while true; do
+        local page_json
+        page_json=$(xas '{
+            "action": "retrieve_by_xpath",
+            "params": {
+                "xpath": "//'"$entity"'",
+                "schema": { "offset": '"$offset"', "amount": '"$batch"' },
+                "count": false
+            },
+            "profiledata": {}
+        }')
+
+        local guids_json
+        guids_json=$(echo "$page_json" | jq '[.objects[].guid]')
+        local page_count
+        page_count=$(echo "$guids_json" | jq 'length')
+
+        [[ "$page_count" -eq 0 ]] && break
+
+        xas '{
+            "action": "delete",
+            "params": { "guids": '"$guids_json"' },
+            "changes": {},
+            "objects": []
+        }' > /dev/null
+
+        deleted=$((deleted + page_count))
+        echo "Deleted $deleted / $total ..."
+
+        # Offset stays at 0 — each delete shrinks the result set,
+        # so we always fetch from the top until nothing is left
+        [[ "$page_count" -lt "$batch" ]] && break
+    done
+
+    echo "Done. $deleted object(s) deleted."
+}
+
+cmd_query() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas query <xpath> [offset] [amount]"
+        echo "  e.g. xas query \"//Main.A[a = 'def']\""
+        exit 1
+    fi
+    local xpath=$1
+    local offset=${2:-0}
+    local amount=${3:-50}
+
+    local result
+    result=$(xas '{
+        "action": "retrieve_by_xpath",
+        "params": {
+            "xpath": "'"$xpath"'",
+            "schema": { "offset": '"$offset"', "amount": '"$amount"' },
+            "count": true
+        },
+        "profiledata": {}
+    }')
+    fmt_objects "$result"
+}
+
+cmd_path() {
+    if [[ $# -lt 3 ]]; then
+        echo "Usage: xas path <guid> <Module.Association> <Module.TargetEntity> [forward|reverse]"
+        exit 1
+    fi
+    local guid=$1 assoc=$2 entity=$3 direction=${4:-forward}
+    xas '{
+        "action": "retrieve_by_path",
+        "params": {
+            "id": "'"$guid"'",
+            "path": "'"$assoc"'",
+            "entity": "'"$entity"'",
+            "direction": "'"$direction"'"
+        },
+        "changes": {},
+        "objects": []
+    }' | jq '.'
+}
+
+cmd_run() {
+    if [[ $# -lt 1 ]]; then
+        echo "Usage: xas run <Module.Microflow> [guid]"
+        exit 1
+    fi
+    local mf=$1
+    local guid=${2:-}
+    local objects='[]' context='[]'
+
+    if [[ -n "$guid" ]]; then
+        local tmp
+        tmp=$(mktemp)
+        trap 'rm -f "$tmp"' RETURN
+        xas '{
+            "action": "retrieve_by_ids",
+            "params": { "ids": ["'"$guid"'"], "schema": {} }
+        }' | jq '.' > "$tmp"
+        local entity hash
+        entity=$(jq -r '.objects[0].objectType' "$tmp")
+        hash=$(jq -r '.objects[0].hash' "$tmp")
+        objects='[{"objectType":"'"$entity"'","guid":"'"$guid"'","hash":"'"$hash"'","attributes":{}}]'
+        context='["'"$guid"'"]'
+    fi
+
+    xas '{
+        "action": "executeaction",
+        "params": { "actionname": "'"$mf"'" },
+        "changes": {},
+        "objects": '"$objects"',
+        "context": '"$context"'
+    }' | jq '.'
+}
+
+
+#--------------------------------------------------------------------------------
+# REPL mode
+#--------------------------------------------------------------------------------
+
+MXCLI_COMMANDS="target login logout status modules entities describe enums roles users create get set delete query path run repl help exit quit"
+
+_xas_entities() {
+    local cache="$HOME/.xas.session.json"
+    [[ -f "$cache" ]] && jq -r '[.metadata[].objectType] | sort | .[]' "$cache" 2>/dev/null || true
+}
+
+_xas_modules() {
+    local cache="$HOME/.xas.session.json"
+    [[ -f "$cache" ]] && jq -r '[.metadata[].objectType | split(".")[0]] | unique | .[]' "$cache" 2>/dev/null || true
+}
+
+_xas_enums() {
+    local cache="$HOME/.xas.session.json"
+    [[ -f "$cache" ]] && jq -r '.enumerations | keys | .[]' "$cache" 2>/dev/null || true
+}
+
+_xas_complete() {
+    local line="${READLINE_LINE}"
+    local words=($line)
+    local nwords=${#words[@]}
+
+    # First word (command completion)
+    if [[ $nwords -eq 0 || ($nwords -eq 1 && "${line}" != *" ") ]]; then
+        local cur="${words[0]:-}"
+        local matches=()
+        for cmd in $MXCLI_COMMANDS; do
+            [[ "$cmd" == "$cur"* ]] && matches+=("$cmd")
+        done
+        if [[ ${#matches[@]} -eq 1 ]]; then
+            READLINE_LINE="${matches[0]} "
+            READLINE_POINT=${#READLINE_LINE}
+        elif [[ ${#matches[@]} -gt 1 ]]; then
+            echo ""
+            echo "${matches[*]}" | tr ' ' '\n' | column
+            echo -n "${MXCLI_PROMPT}${line}"
+        fi
+        return
+    fi
+
+    local cmd="${words[0]}"
+    local cur=""
+    [[ "$line" != *" " ]] && cur="${words[$((nwords-1))]}"
+
+    local candidates=()
+
+    case "$cmd" in
+        describe|create)
+            while IFS= read -r e; do
+                [[ "$e" == "$cur"* ]] && candidates+=("$e")
+            done < <(_xas_entities)
+            ;;
+        set)
+            # guid is arg1 (no completion), entity is arg2
+            local argpos=$nwords; [[ "$line" == *" " ]] && argpos=$((nwords+1))
+            if [[ $argpos -eq 3 ]]; then
+                while IFS= read -r e; do
+                    [[ "$e" == "$cur"* ]] && candidates+=("$e")
+                done < <(_xas_entities)
+            fi
+            ;;
+        entities)
+            while IFS= read -r m; do
+                [[ "$m" == "$cur"* ]] && candidates+=("$m")
+            done < <(_xas_modules)
+            ;;
+        enums)
+            while IFS= read -r e; do
+                [[ "$e" == "$cur"* ]] && candidates+=("$e")
+            done < <(_xas_enums)
+            ;;
+        path)
+            local argpos=$nwords; [[ "$line" == *" " ]] && argpos=$((nwords+1))
+            if [[ $argpos -eq 5 ]]; then
+                for d in forward reverse; do
+                    [[ "$d" == "$cur"* ]] && candidates+=("$d")
+                done
+            fi
+            ;;
+        query)
+            local argpos=$nwords; [[ "$line" == *" " ]] && argpos=$((nwords+1))
+            if [[ $argpos -eq 2 ]]; then
+                while IFS= read -r e; do
+                    local s="//$e"; [[ "$s" == "$cur"* ]] && candidates+=("$s")
+                done < <(_xas_entities)
+            fi
+            ;;
+    esac
+
+    if [[ ${#candidates[@]} -eq 1 ]]; then
+        local prefix="${line%$cur}"
+        READLINE_LINE="${prefix}${candidates[0]} "
+        READLINE_POINT=${#READLINE_LINE}
+    elif [[ ${#candidates[@]} -gt 1 ]]; then
+        echo ""
+        printf '%s\n' "${candidates[@]}" | column
+        echo -n "${MXCLI_PROMPT}${line}"
+    fi
+}
+
+cmd_repl() {
+    bind -x '"\t":"_xas_complete"'
+
+    set -o history
+
+    local host
+    host=$(config_get "host" 2>/dev/null || echo "not set")
+    echo "xas REPL  —  $host"
+    echo "Tab completion active. Type 'help' for commands, Ctrl-D or 'exit' to quit."
+    echo ""
+
+    while true; do
+        MXCLI_PROMPT="mx> "
+        read -e -r -p "$MXCLI_PROMPT" line || { echo ""; break; }
+        [[ -z "$line" ]] && continue
+        [[ "$line" == "exit" || "$line" == "quit" ]] && break
+
+        history -s "$line"
+
+        local words=($line)
+        local rcmd="${words[0]}"
+        local rargs=("${words[@]:1}")
+
+        case "$rcmd" in
+            target)   cmd_target   "${rargs[@]}" ;;
+            login)    cmd_login ;;
+            logout)   cmd_logout ;;
+            status)   cmd_status ;;
+            modules)  cmd_modules ;;
+            entities) cmd_entities "${rargs[@]}" ;;
+            describe) cmd_describe "${rargs[@]}" ;;
+            enums)    cmd_enums    "${rargs[@]}" ;;
+            roles)    cmd_roles ;;
+            users)    cmd_users ;;
+            create)   cmd_create   "${rargs[@]}" ;;
+            get)      cmd_get      "${rargs[@]}" ;;
+            set)      cmd_set      "${rargs[@]}" ;;
+            delete)   cmd_delete   "${rargs[@]}" ;;
+            drop)     cmd_drop     "${rargs[@]}" ;;
+            query)    cmd_query    "${rargs[@]}" ;;
+            path)     cmd_path     "${rargs[@]}" ;;
+            run)      cmd_run      "${rargs[@]}" ;;
+            help)     usage ;;
+            repl)     echo "Already in REPL mode." ;;
+            *)        echo "Unknown command: $rcmd  (type 'help' for list)" ;;
+        esac
+    done
+
+    echo "Bye."
+}
+
+#--------------------------------------------------------------------------------
+# Usage
+#--------------------------------------------------------------------------------
+usage() {
+    cat <<EOF
+xas — Mendix /xas/ CLI
+  config : ~/.xas.json
+  cache  : ~/.xas.session.json  (populated at login)
+
+SESSION
+  target    <host> <user> <pass>               Set server and credentials
+  login                                         Authenticate and cache session
+  logout                                        End session and clear cache
+  status                                        Show target, session, and roles
+
+SCHEMA  (reads from local session cache — no network calls)
+  modules                                       List all modules
+  entities  [module]                            List entities, optionally filtered
+  describe  <Module.Entity>                     Show attributes and associations
+  enums     [Module.EnumName]                   List enumerations or values of one
+  roles                                         List user roles
+  users                                         List demo users (dev mode only)
+
+OBJECTS
+  create    <Module.Entity> [key=val ...]       Instantiate and commit an object
+  get       <guid>                              Retrieve object by guid
+  set       <guid> <Module.Entity> key=val ...  Update attributes
+  delete    <guid> [guid ...]                   Delete one or more objects
+  drop      <Module.Entity> [--yes]             Delete all objects of an entity type
+
+QUERY
+  query     <xpath> [offset] [amount]           Retrieve by XPath
+  path      <guid> <Assoc> <Entity> [fwd|rev]   Traverse association
+  run       <Module.Microflow> [guid]           Execute a microflow
+  repl                                          Start interactive REPL with tab completion
+
+EXAMPLES
+  xas target http://localhost:8080 MxAdmin secret
+  xas login
+  xas modules
+  xas entities Main
+  xas describe Main.Customer
+  xas enums Main.CustomerStatus
+  xas create Main.Customer Name=Acme Status=Active
+  xas query "//Main.Customer[Status = 'Active']"
+  xas set 281474976710657 Main.Customer Status=Inactive
+  xas path 281474976710657 Main.Customer_Address Main.Address forward
+  xas run Main.SendWelcomeEmail 281474976710657
+  xas delete 281474976710657
+  xas logout
+  xas repl
+EOF
+}
+
+#--------------------------------------------------------------------------------
+# Dispatch
+#--------------------------------------------------------------------------------
+if [[ $# -eq 0 ]]; then usage; exit 0; fi
+
+cmd=$1; shift
+case $cmd in
+    target)   cmd_target   "$@" ;;
+    login)    cmd_login         ;;
+    logout)   cmd_logout        ;;
+    status)   cmd_status        ;;
+    modules)  cmd_modules       ;;
+    entities) cmd_entities  "$@" ;;
+    describe) cmd_describe  "$@" ;;
+    enums)    cmd_enums     "$@" ;;
+    roles)    cmd_roles         ;;
+    users)    cmd_users         ;;
+    create)   cmd_create   "$@" ;;
+    get)      cmd_get      "$@" ;;
+    set)      cmd_set      "$@" ;;
+    delete)   cmd_delete   "$@" ;;
+    drop)     cmd_drop     "$@" ;;
+    query)    cmd_query    "$@" ;;
+    path)     cmd_path     "$@" ;;
+    run)      cmd_run      "$@" ;;
+    repl)     cmd_repl          ;;
+    *)        echo "Unknown command: $cmd"; usage; exit 1 ;;
+esac
+
